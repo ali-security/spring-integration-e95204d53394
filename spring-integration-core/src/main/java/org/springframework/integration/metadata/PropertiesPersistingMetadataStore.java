@@ -95,7 +95,8 @@ public class PropertiesPersistingMetadataStore implements ConcurrentMetadataStor
 	@Override
 	public void afterPropertiesSet() {
 		File baseDir = new File(this.baseDirectory);
-		if (!baseDir.mkdirs() && this.logger.isWarnEnabled()) {
+		boolean baseDirectoryCreated = baseDir.mkdirs();
+		if (!baseDirectoryCreated && this.logger.isWarnEnabled()) {
 			this.logger.warn("Failed to create directories for " + baseDir);
 		}
 		this.file = new File(baseDir, this.fileName);
@@ -103,6 +104,13 @@ public class PropertiesPersistingMetadataStore implements ConcurrentMetadataStor
 			if (!this.file.exists() && !this.file.createNewFile() && this.logger.isWarnEnabled()) {
 				this.logger.warn("Failed to create file " + this.file);
 			}
+			// Only tighten the directory if this instance created it, to avoid changing
+			// the permissions of a pre-existing, possibly shared, directory.
+			if (baseDirectoryCreated) {
+				restrictToOwner(baseDir);
+				baseDir.setExecutable(true, true);
+			}
+			restrictToOwner(this.file);
 		}
 		catch (Exception e) {
 			throw new IllegalArgumentException("Failed to create metadata-store file '"
@@ -263,6 +271,14 @@ public class PropertiesPersistingMetadataStore implements ConcurrentMetadataStor
 				this.logger.warn("Failed to close InputStream for: " + this.file.getAbsolutePath());
 			}
 		}
+	}
+
+	private static void restrictToOwner(File target) {
+		target.setReadable(false, false);
+		target.setWritable(false, false);
+		target.setExecutable(false, false);
+		target.setReadable(true, true);
+		target.setWritable(true, true);
 	}
 
 }
