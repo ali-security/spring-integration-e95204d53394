@@ -29,6 +29,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.Test;
@@ -46,13 +48,17 @@ import org.springframework.integration.dsl.IntegrationFlow;
 import org.springframework.integration.dsl.IntegrationFlows;
 import org.springframework.integration.dsl.MessageChannels;
 import org.springframework.integration.dsl.context.IntegrationFlowContext;
+import org.springframework.integration.support.MessageBuilder;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
 import org.springframework.messaging.support.GenericMessage;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 
+import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Hooks;
+import reactor.core.scheduler.Schedulers;
 
 
 /**
@@ -183,9 +189,11 @@ public class ReactiveStreamsTests {
 
 		IntegrationFlow integrationFlow = f -> f
 				.split((splitter) -> splitter.delimiters(","))
-				.<String, String>fluxTransform(flux -> flux
-						.map(Message::getPayload)
-						.map(String::toUpperCase))
+				.<String, Message<String>>fluxTransform(flux -> flux
+						.map(message ->
+								MessageBuilder.withPayload(message.getPayload().toUpperCase())
+										.copyHeaders(message.getHeaders())
+										.build()))
 				.aggregate(a -> a
 						.outputProcessor(group -> group
 								.getMessages()
@@ -207,6 +215,60 @@ public class ReactiveStreamsTests {
 
 		assertThat(receive).isNotNull();
 		assertThat(receive.getPayload()).isEqualTo("A,B,C,D,E");
+
+		integrationFlowRegistration.destroy();
+	}
+
+	@Test
+	void testFluxTransformThrowsWhenFunctionEmitsRawPayload() throws InterruptedException {
+		IntegrationFlow integrationFlow =
+				f -> f
+						.<String, String>fluxTransform(flux -> flux
+								.map(Message::getPayload))
+						.channel(new QueueChannel());
+
+		IntegrationFlowContext.IntegrationFlowRegistration integrationFlowRegistration =
+				this.integrationFlowContext.registration(integrationFlow).register();
+
+		MessageChannel inputChannel = integrationFlowRegistration.getInputChannel();
+
+		AtomicReference<Throwable> droppedError = new AtomicReference<>();
+		CountDownLatch errorLatch = new CountDownLatch(1);
+		// The error reaches the subscriber without an error callback: depending on the thread it is
+		// either dropped or handled by the scheduler as an 'ErrorCallbackNotImplemented' wrapper.
+		Consumer<Throwable> errorCapture = (error) -> {
+			Throwable cause = Exceptions.isErrorCallbackNotImplemented(error) ? error.getCause() : error;
+			if (droppedError.compareAndSet(null, cause)) {
+				errorLatch.countDown();
+			}
+		};
+		Hooks.onErrorDropped(errorCapture);
+		Schedulers.onHandleError((thread, error) -> errorCapture.accept(error));
+		try {
+			// The reactive subscription chain settles asynchronously, so retry the send
+			// until the channel has a subscriber; a failed attempt delivers nothing.
+			boolean sent = false;
+			long deadline = System.currentTimeMillis() + 5_000;
+			while (!sent && System.currentTimeMillis() < deadline) {
+				try {
+					sent = inputChannel.send(new GenericMessage<>("test"));
+				}
+				catch (Exception ex) {
+					Thread.sleep(100);
+				}
+			}
+			assertThat(sent).isTrue();
+
+			assertThat(errorLatch.await(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(droppedError.get())
+					.isInstanceOf(IllegalStateException.class)
+					.hasMessage(
+							"The 'fluxFunction' must emit a Message<?> for every element; got: class java.lang.String");
+		}
+		finally {
+			Hooks.resetOnErrorDropped();
+			Schedulers.resetOnHandleError();
+		}
 
 		integrationFlowRegistration.destroy();
 	}
