@@ -444,7 +444,7 @@ public class TcpMessageMapperTests {
 				.setHeader("bar", "baz")
 				.build();
 		TcpMessageMapper mapper = new TcpMessageMapper();
-		mapper.setBytesMessageMapper(new EmbeddedJsonHeadersMessageMapper());
+		mapper.setBytesMessageMapper(new EmbeddedJsonHeadersMessageMapper("*"));
 		byte[] bytes = (byte[]) mapper.fromMessage(outMessage);
 
 		TcpConnection connection = mock(TcpConnection.class);

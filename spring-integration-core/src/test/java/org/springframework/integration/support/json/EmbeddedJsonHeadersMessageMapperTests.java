@@ -20,6 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 
 import org.junit.Test;
@@ -42,7 +43,7 @@ public class EmbeddedJsonHeadersMessageMapperTests {
 
 	@Test
 	public void testEmbedAll() {
-		EmbeddedJsonHeadersMessageMapper mapper = new EmbeddedJsonHeadersMessageMapper();
+		EmbeddedJsonHeadersMessageMapper mapper = new EmbeddedJsonHeadersMessageMapper("*");
 		GenericMessage<String> message = new GenericMessage<>("foo");
 		assertThat(mapper.toMessage(mapper.fromMessage(message))).isEqualTo(message);
 	}
@@ -52,9 +53,11 @@ public class EmbeddedJsonHeadersMessageMapperTests {
 		EmbeddedJsonHeadersMessageMapper mapper = new EmbeddedJsonHeadersMessageMapper(MessageHeaders.ID);
 		GenericMessage<String> message = new GenericMessage<>("foo");
 		byte[] encodedMessage = mapper.fromMessage(message);
+		// some delay to prove the original timestamp (not a fresh one) is restored
+		Thread.sleep(2);
 		Message<?> decoded = mapper.toMessage(encodedMessage);
 		assertThat(decoded.getPayload()).isEqualTo(message.getPayload());
-		assertThat(decoded.getHeaders().getTimestamp()).isNotEqualTo(message.getHeaders().getTimestamp());
+		assertThat(decoded.getHeaders().getTimestamp()).isEqualTo(message.getHeaders().getTimestamp());
 
 		ObjectMapper objectMapper = new ObjectMapper();
 		Map<String, Object> encodedMessageToCheck =
@@ -68,12 +71,12 @@ public class EmbeddedJsonHeadersMessageMapperTests {
 
 		@SuppressWarnings("unchecked")
 		Map<String, Object> headersToCheck = (Map<String, Object>) headers;
-		assertThat(headersToCheck).doesNotContainKey(MessageHeaders.TIMESTAMP);
+		assertThat(headersToCheck).containsKey(MessageHeaders.TIMESTAMP);
 	}
 
 	@Test
 	public void testBytesEmbedAll() throws Exception {
-		EmbeddedJsonHeadersMessageMapper mapper = new EmbeddedJsonHeadersMessageMapper();
+		EmbeddedJsonHeadersMessageMapper mapper = new EmbeddedJsonHeadersMessageMapper("*");
 		GenericMessage<byte[]> message = new GenericMessage<>("foo".getBytes());
 		Thread.sleep(2);
 		byte[] bytes = mapper.fromMessage(message);
@@ -102,7 +105,7 @@ public class EmbeddedJsonHeadersMessageMapperTests {
 		bb.get(headerBytes);
 		String headers = new String(headerBytes);
 		assertThat(headers).contains(message.getHeaders().getId().toString());
-		assertThat(headers).doesNotContain(MessageHeaders.TIMESTAMP);
+		assertThat(headers).contains(MessageHeaders.TIMESTAMP);
 		assertThat(headers).doesNotContain("bar");
 		assertThat(bb.getInt()).isEqualTo(3);
 		assertThat(bb.remaining()).isEqualTo(3);
@@ -127,14 +130,14 @@ public class EmbeddedJsonHeadersMessageMapperTests {
 
 	@Test
 	public void testBytesDecodeAll() {
-		EmbeddedJsonHeadersMessageMapper mapper = new EmbeddedJsonHeadersMessageMapper();
+		EmbeddedJsonHeadersMessageMapper mapper = new EmbeddedJsonHeadersMessageMapper("*");
 		GenericMessage<byte[]> message = new GenericMessage<>("foo".getBytes());
 		Message<?> decoded = mapper.toMessage(mapper.fromMessage(message));
 		assertThat(decoded).isEqualTo(message);
 	}
 
 	@Test
-	public void testDontMapIdButOthers() throws Exception {
+	public void testStandardHeadersAlwaysIncludedEvenWhenExcludedByPattern() throws Exception {
 		EmbeddedJsonHeadersMessageMapper mapper = new EmbeddedJsonHeadersMessageMapper("!" + MessageHeaders.ID, "*");
 		GenericMessage<String> message = new GenericMessage<>("foo",  Collections.singletonMap("bar", "baz"));
 		byte[] encodedMessage = mapper.fromMessage(message);
@@ -151,14 +154,84 @@ public class EmbeddedJsonHeadersMessageMapperTests {
 
 		@SuppressWarnings("unchecked")
 		Map<String, Object> headersToCheck = (Map<String, Object>) headers;
-		assertThat(headersToCheck).doesNotContainKey(MessageHeaders.ID);
-		assertThat(headersToCheck).containsKey(MessageHeaders.TIMESTAMP);
-		assertThat(headersToCheck).containsKey("bar");
+		assertThat(headersToCheck).containsKeys(MessageHeaders.ID, MessageHeaders.TIMESTAMP, "bar");
 
 		Message<?> decoded = mapper.toMessage(mapper.fromMessage(message));
 		assertThat(decoded.getHeaders().getTimestamp()).isEqualTo(message.getHeaders().getTimestamp());
-		assertThat(decoded.getHeaders().getId()).isNotEqualTo(message.getHeaders().getId());
+		assertThat(decoded.getHeaders().getId()).isEqualTo(message.getHeaders().getId());
 		assertThat(decoded.getHeaders().get("bar")).isEqualTo("baz");
+	}
+
+	@Test
+	public void testStandardHeadersAlwaysEmbeddedByDefault() throws InterruptedException {
+		EmbeddedJsonHeadersMessageMapper mapper = new EmbeddedJsonHeadersMessageMapper();
+		GenericMessage<String> message =
+				new GenericMessage<>("foo", Collections.singletonMap(MessageHeaders.CONTENT_TYPE, "text/plain"));
+		Thread.sleep(2);
+		Message<?> decoded = mapper.toMessage(mapper.fromMessage(message));
+		assertThat(decoded.getHeaders().getId()).isEqualTo(message.getHeaders().getId());
+		assertThat(decoded.getHeaders().getTimestamp()).isEqualTo(message.getHeaders().getTimestamp());
+		assertThat(decoded.getHeaders().get(MessageHeaders.CONTENT_TYPE)).isEqualTo("text/plain");
+	}
+
+	@Test
+	public void testUntrustedHeadersOnWireArePrunedOnDecodeNativeFormat() {
+		EmbeddedJsonHeadersMessageMapper untrustedProducer = new EmbeddedJsonHeadersMessageMapper("*");
+		GenericMessage<byte[]> message =
+				new GenericMessage<>("test".getBytes(), Collections.singletonMap("untrusted", "attacker-value"));
+		byte[] bytesOnTheWire = untrustedProducer.fromMessage(message);
+
+		EmbeddedJsonHeadersMessageMapper restrictedConsumer = new EmbeddedJsonHeadersMessageMapper();
+		Message<?> decoded = restrictedConsumer.toMessage(bytesOnTheWire);
+
+		assertThat(decoded.getHeaders().get("untrusted")).isNull();
+		assertThat(decoded.getHeaders().getId()).isEqualTo(message.getHeaders().getId());
+		assertThat(decoded.getHeaders().getTimestamp()).isEqualTo(message.getHeaders().getTimestamp());
+	}
+
+	@Test
+	public void testUntrustedHeadersOnWireArePrunedOnDecodeJson() {
+		EmbeddedJsonHeadersMessageMapper untrustedProducer = new EmbeddedJsonHeadersMessageMapper("*");
+		untrustedProducer.setRawBytes(false);
+		GenericMessage<String> message =
+				new GenericMessage<>("test", Collections.singletonMap("untrusted", "attacker-value"));
+		byte[] bytesOnTheWire = untrustedProducer.fromMessage(message);
+
+		EmbeddedJsonHeadersMessageMapper restrictedConsumer = new EmbeddedJsonHeadersMessageMapper();
+		restrictedConsumer.setRawBytes(false);
+		Message<?> decoded = restrictedConsumer.toMessage(bytesOnTheWire);
+
+		assertThat(decoded.getHeaders().get("untrusted")).isNull();
+		assertThat(decoded.getHeaders().getId()).isEqualTo(message.getHeaders().getId());
+		assertThat(decoded.getHeaders().getTimestamp()).isEqualTo(message.getHeaders().getTimestamp());
+	}
+
+	@Test
+	public void testInjectedControlHeadersOnWireAreDroppedByDefault() {
+		Map<String, Object> injectedHeaders = new HashMap<>();
+		injectedHeaders.put(MessageHeaders.REPLY_CHANNEL, "attackerReplyChannel");
+		injectedHeaders.put(MessageHeaders.ERROR_CHANNEL, "attackerErrorChannel");
+		injectedHeaders.put("routingSlip", "attackerRoutingSlip");
+		injectedHeaders.put("json__TypeId__", "java.lang.Runtime");
+
+		EmbeddedJsonHeadersMessageMapper untrustedProducer = new EmbeddedJsonHeadersMessageMapper("*");
+		EmbeddedJsonHeadersMessageMapper restrictedConsumer = new EmbeddedJsonHeadersMessageMapper();
+
+		GenericMessage<byte[]> nativeMessage = new GenericMessage<>("test".getBytes(), injectedHeaders);
+		Message<?> decoded = restrictedConsumer.toMessage(untrustedProducer.fromMessage(nativeMessage));
+		assertThat(decoded.getHeaders().getId()).isEqualTo(nativeMessage.getHeaders().getId());
+		assertThat(decoded.getHeaders().getReplyChannel()).isNull();
+		assertThat(decoded.getHeaders().getErrorChannel()).isNull();
+		assertThat(decoded.getHeaders()).doesNotContainKeys("routingSlip", "json__TypeId__");
+
+		untrustedProducer.setRawBytes(false);
+		GenericMessage<String> jsonMessage = new GenericMessage<>("test", injectedHeaders);
+		decoded = restrictedConsumer.toMessage(untrustedProducer.fromMessage(jsonMessage));
+		assertThat(decoded.getPayload()).isEqualTo("test");
+		assertThat(decoded.getHeaders().getId()).isEqualTo(jsonMessage.getHeaders().getId());
+		assertThat(decoded.getHeaders().getReplyChannel()).isNull();
+		assertThat(decoded.getHeaders().getErrorChannel()).isNull();
+		assertThat(decoded.getHeaders()).doesNotContainKeys("routingSlip", "json__TypeId__");
 	}
 
 }
